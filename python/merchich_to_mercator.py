@@ -2,9 +2,12 @@ import json
 import re
 import shlex
 import sys
+import threading
 import tkinter as tk
 import tkinter.font as tkfont
 import urllib.parse
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from tkinter import filedialog
 
 # --- Parsing (pure, testable) -------------------------------------------------
@@ -47,6 +50,151 @@ def parse_line(line: str, line_no: int = 1) -> tuple[float, float, dict]:
     return x, y, props
 
 
+def map_collection(rows: list, pts: list, geom_type: str) -> dict:
+    """FeatureCollection for the live map: one point per input line, plus the line/polygon shape if valid."""
+    features = [
+        {"type": "Feature", "properties": {**props, "_i": i, "_x": x, "_y": y},
+         "geometry": {"type": "Point", "coordinates": pt}}
+        for i, ((x, y, props), pt) in enumerate(zip(rows, pts), start=1)
+    ]
+    shape = None
+    if geom_type == "LineString" and len(pts) >= 2:
+        shape = {"type": "LineString", "coordinates": pts}
+    elif geom_type == "Polygon" and len(pts) >= 3:
+        shape = {"type": "Polygon", "coordinates": [pts + ([pts[0]] if pts[0] != pts[-1] else [])]}
+    if shape:
+        merged = {k: v for _, _, p in rows for k, v in p.items()}
+        features.append({"type": "Feature", "properties": {**merged, "_shape": True}, "geometry": shape})
+    return {"type": "FeatureCollection", "features": features}
+
+
+# --- Live map page (served on 127.0.0.1, polls /data) -------------------------
+
+MAP_HTML = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Live Map · Merchich → WGS 84</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
+<style>
+  :root { --accent:#007AFF; --text:#1D1D1F; --secondary:#6E6E73; --ok:#34C759; --err:#FF3B30;
+          --font:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI Variable Text","Segoe UI",Roboto,sans-serif; }
+  html, body, #map { height:100%; margin:0; background:#F5F5F7; }
+  body, .leaflet-container { font:14px/1.4 var(--font); color:var(--text); }
+  .pill { position:absolute; z-index:1000; top:12px; left:50%; transform:translateX(-50%);
+          max-width:calc(100% - 140px); padding:7px 14px; border-radius:999px; white-space:nowrap;
+          overflow:hidden; text-overflow:ellipsis; font-size:13px; font-weight:600;
+          background:rgba(255,255,255,.78); backdrop-filter:blur(16px) saturate(180%);
+          -webkit-backdrop-filter:blur(16px) saturate(180%); box-shadow:0 2px 12px rgba(0,0,0,.12); }
+  .pill::before { content:"●"; margin-right:6px; }
+  .pill.ok::before { color:var(--ok); } .pill.err { color:var(--err); } .pill.off { color:var(--secondary); }
+  .leaflet-bar { border:none !important; box-shadow:0 2px 12px rgba(0,0,0,.15) !important; border-radius:10px !important; overflow:hidden; }
+  .leaflet-bar a { color:var(--text); }
+  .leaflet-control-layers { border:none !important; border-radius:10px !important; box-shadow:0 2px 12px rgba(0,0,0,.15) !important; }
+  .leaflet-tooltip { font:600 13px/1.35 var(--font); border:none; border-radius:8px; padding:6px 10px;
+                     box-shadow:0 2px 10px rgba(0,0,0,.15); }
+  .leaflet-popup-content-wrapper { border-radius:14px; box-shadow:0 8px 30px rgba(0,0,0,.18); }
+  .leaflet-popup-content { margin:14px 16px; }
+  .pop h3 { margin:0 0 8px; font-size:15px; }
+  .pop table { border-collapse:collapse; width:100%; }
+  .pop th, .pop td { text-align:left; padding:4px 0; border-top:1px solid #E8E8ED; vertical-align:top; word-break:break-word; }
+  .pop th { color:var(--secondary); font-weight:500; padding-right:12px; white-space:nowrap; }
+  .meta { color:var(--secondary); font-size:12px; font-weight:400; }
+  .pop .meta { margin-top:10px; }
+  .copy { display:inline-block; margin-top:8px; color:var(--accent); text-decoration:none; font-weight:600; }
+  @media (max-width:600px) {
+    .pill { top:auto; bottom:calc(28px + env(safe-area-inset-bottom)); max-width:calc(100% - 32px); }
+    .leaflet-bar a { width:44px !important; height:44px !important; line-height:44px !important; font-size:20px !important; }
+  }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="pill" class="pill off">Connecting…</div>
+<script>
+const map = L.map('map').setView([34, -5], 6);
+const osm = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
+  { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors' }).addTo(map);
+const sat = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+  { maxZoom: 19, attribution: 'Imagery &copy; Esri' });
+L.control.layers({ Map: osm, Satellite: sat }).addTo(map);
+L.control.scale().addTo(map);
+
+let layer = null, rev = -1, count = -1;
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const userProps = p => Object.entries(p).filter(([k]) => !k.startsWith('_'));
+const fmt = v => (v !== null && typeof v === 'object') ? JSON.stringify(v) : String(v);
+function title(p) {
+  if (p.name != null) return fmt(p.name);
+  const e = userProps(p);
+  return e.length ? fmt(e[0][1]) : (p._shape ? 'Shape' : 'Point ' + p._i);
+}
+function popup(p, ll) {
+  const rows = userProps(p).map(([k, v]) => `<tr><th>${esc(k)}</th><td>${esc(fmt(v))}</td></tr>`).join('');
+  const meta = ll ? `<div class="meta">${ll.lat.toFixed(6)}, ${ll.lng.toFixed(6)}<br>X ${esc(p._x)} · Y ${esc(p._y)} (EPSG:26191)</div>
+    <a href="#" class="copy" data-c="${ll.lat.toFixed(8)}, ${ll.lng.toFixed(8)}">Copy coordinates</a>` : '';
+  return `<div class="pop"><h3>${esc(title(p))}</h3>${rows ? `<table>${rows}</table>` : '<div class="meta">No properties</div>'}${meta}</div>`;
+}
+function fit() {
+  if (layer && layer.getLayers().length) map.fitBounds(layer.getBounds(), { padding: [48, 48], maxZoom: 16 });
+}
+function render(fc) {
+  if (layer) layer.remove();
+  layer = L.geoJSON(fc, {
+    style: () => ({ color: '#007AFF', weight: 3, fillColor: '#007AFF', fillOpacity: .15 }),
+    pointToLayer: (f, ll) => L.circleMarker(ll, { radius: 7, color: '#fff', weight: 2, fillColor: '#007AFF', fillOpacity: 1 }),
+    onEachFeature: (f, l) => {
+      const p = f.properties, ll = l.getLatLng ? l.getLatLng() : null;
+      l.bindTooltip(esc(title(p)) + (ll ? `<br><span class="meta">${ll.lat.toFixed(6)}, ${ll.lng.toFixed(6)}</span>` : ''),
+                    { direction: 'top', offset: [0, -8], sticky: !ll });
+      l.bindPopup(() => popup(p, ll), { maxWidth: Math.min(320, innerWidth - 48) });
+      if (ll) { l.on('mouseover', () => l.setRadius(10)); l.on('mouseout', () => l.setRadius(7)); }
+    },
+  }).addTo(map);
+  layer.eachLayer(l => { if (l.getLatLng) l.bringToFront(); });  // points above shapes
+}
+const pillEl = document.getElementById('pill');
+function pill(cls, text) { pillEl.className = 'pill ' + cls; pillEl.textContent = text; pillEl.title = text; }
+
+const Fit = L.Control.extend({ options: { position: 'topleft' }, onAdd() {
+  const a = L.DomUtil.create('a', '', L.DomUtil.create('div', 'leaflet-bar'));
+  a.href = '#'; a.title = 'Fit to data'; a.innerHTML = '⤢'; a.setAttribute('role', 'button');
+  L.DomEvent.on(a, 'click', e => { L.DomEvent.preventDefault(e); fit(); });
+  L.DomEvent.disableClickPropagation(a.parentNode);
+  return a.parentNode;
+}});
+map.addControl(new Fit());
+
+document.addEventListener('click', e => {
+  const a = e.target.closest('.copy'); if (!a) return;
+  e.preventDefault();
+  navigator.clipboard.writeText(a.dataset.c).then(() => { a.textContent = 'Copied ✓'; });
+});
+
+async function poll() {
+  try {
+    const d = await (await fetch('/data', { cache: 'no-store' })).json();
+    if (d.rev !== rev && d.data) {
+      rev = d.rev; render(d.data);
+      const n = d.data.features.length;
+      if (n !== count) { count = n; fit(); }
+    }
+    const n = d.data ? d.data.features.filter(f => !f.properties._shape).length : 0;
+    d.error ? pill('err', d.error) : pill('ok', `Live · ${n} point${n === 1 ? '' : 's'}`);
+  } catch (e) {
+    pill('off', 'App closed');
+  }
+  setTimeout(poll, 1000);
+}
+poll();
+</script>
+</body>
+</html>
+"""
+
+
 # --- Apple HIG–inspired palette & type ----------------------------------------
 
 
@@ -73,6 +221,8 @@ def _pick(families: set[str], *names: str) -> str:
 # --- App ----------------------------------------------------------------------
 
 SAMPLE = '818043 457664 name:"Point A" id:1\n807488 449167 name:"Point B" id:2'
+STACK_BELOW = 820  # px: panes go vertical
+COMPACT_BELOW = 640  # px: toolbar/footer stack, subtitle hides
 
 
 class GeoJsonConverterApp:
@@ -82,12 +232,17 @@ class GeoJsonConverterApp:
         self.root = root
         self.root.title("Merchich → WGS 84")
         self.root.geometry("980x640")
-        self.root.minsize(760, 520)
+        self.root.minsize(420, 480)
         self.root.configure(bg=Palette.BG)
 
         # EPSG:26191 Merchich / Nord Maroc -> WGS 84
         self.transformer = Transformer.from_crs("EPSG:26191", "EPSG:4326", always_xy=True)
         self._pending = None
+        self._layout = None
+        self._server = None
+        self._rev = 0
+        self._map_data = None
+        self._map_payload = b'{"rev":0,"data":null,"error":null}'
 
         fams = set(tkfont.families(root))
         ui = _pick(fams, "Segoe UI Variable Text", "Segoe UI", "Helvetica")
@@ -101,6 +256,7 @@ class GeoJsonConverterApp:
 
         self._build_ui()
         self._bind_shortcuts()
+        self.root.bind("<Configure>", self._on_resize)
         self.convert_coordinates()
 
     # ---- widgets ----
@@ -111,64 +267,71 @@ class GeoJsonConverterApp:
         main.pack(fill=tk.BOTH, expand=True)
 
         # Header
-        tk.Label(main, text="Merchich → WGS 84", font=self.f_title, bg=P.BG, fg=P.TEXT).pack(anchor=tk.W)
-        tk.Label(
+        self.title_lbl = tk.Label(main, text="Merchich → WGS 84", font=self.f_title, bg=P.BG, fg=P.TEXT)
+        self.title_lbl.pack(anchor=tk.W)
+        self.subtitle_lbl = tk.Label(
             main, text="Convert EPSG:26191 coordinates to GeoJSON (EPSG:4326)",
             font=self.f_body, bg=P.BG, fg=P.SECONDARY,
-        ).pack(anchor=tk.W, pady=(2, 16))
+        )
+        self.subtitle_lbl.pack(anchor=tk.W, pady=(2, 0))
 
-        # Toolbar
+        # Toolbar (re-gridded by _on_resize)
         bar = tk.Frame(main, bg=P.BG)
-        bar.pack(fill=tk.X, pady=(0, 16))
+        bar.pack(fill=tk.X, pady=16)
         self.geom_type_var = tk.StringVar(value="Point")
         self.structure_var = tk.StringVar(value="FeatureCollection")
-        self._segmented(bar, "Geometry", self.geom_type_var,
-                        [("Point", "Point"), ("Line", "LineString"), ("Polygon", "Polygon")])
-        self._segmented(bar, "Output", self.structure_var,
-                        [("Collection", "FeatureCollection"), ("Geometry", "Geometry Only")])
         self.use_api_var = tk.BooleanVar(value=False)
-        tk.Checkbutton(
-            bar, text="ArcGIS REST URL", variable=self.use_api_var, command=self.convert_coordinates,
-            font=self.f_body, bg=P.BG, fg=P.TEXT, activebackground=P.BG, selectcolor=P.CARD,
-            bd=0, highlightthickness=0, cursor="hand2",
-        ).pack(side=tk.LEFT, padx=(8, 0))
+        self.toolbar_items = [
+            self._segmented(bar, "Geometry", self.geom_type_var,
+                            [("Point", "Point"), ("Line", "LineString"), ("Polygon", "Polygon")]),
+            self._segmented(bar, "Output", self.structure_var,
+                            [("Collection", "FeatureCollection"), ("Geometry", "Geometry Only")]),
+            tk.Checkbutton(
+                bar, text="ArcGIS REST URL", variable=self.use_api_var, command=self.convert_coordinates,
+                font=self.f_body, bg=P.BG, fg=P.TEXT, activebackground=P.BG, selectcolor=P.CARD,
+                bd=0, highlightthickness=0, cursor="hand2",
+            ),
+        ]
+
+        # Footer: status + actions (packed before the cards so it never gets squeezed out)
+        foot = tk.Frame(main, bg=P.BG)
+        foot.pack(side=tk.BOTTOM, fill=tk.X, pady=(16, 0))
+        foot.columnconfigure(0, weight=1)
+        self.status_row = tk.Frame(foot, bg=P.BG)
+        self.status_dot = tk.Label(self.status_row, text="●", font=self.f_caption, bg=P.BG, fg=P.SECONDARY)
+        self.status_dot.pack(side=tk.LEFT, anchor=tk.N)
+        self.status_var = tk.StringVar(value="Ready")
+        self.status_lbl = tk.Label(self.status_row, textvariable=self.status_var, font=self.f_body,
+                                   bg=P.BG, fg=P.SECONDARY, justify=tk.LEFT, anchor=tk.W)
+        self.status_lbl.pack(side=tk.LEFT, padx=(6, 0))
+
+        self.actions = tk.Frame(foot, bg=P.BG)
+        self._button(self.actions, "Clear", self.clear_all, P.BG, P.FILL, P.ACCENT).pack(side=tk.LEFT)
+        self._button(self.actions, "Save…", self.save_geojson, P.FILL, P.FILL_HOVER, P.TEXT).pack(side=tk.LEFT, padx=(8, 0))
+        self._button(self.actions, "Map", self.open_map, P.FILL, P.FILL_HOVER, P.TEXT).pack(side=tk.LEFT, padx=8)
+        self.copy_btn = self._button(self.actions, "Copy", self.copy_to_clipboard, P.ACCENT, P.ACCENT_HOVER, "#FFFFFF")
+        self.copy_btn.pack(side=tk.LEFT)
 
         # Cards
-        paned = tk.PanedWindow(main, orient=tk.HORIZONTAL, bg=P.BG, sashwidth=12, bd=0)
-        paned.pack(fill=tk.BOTH, expand=True)
+        self.paned = tk.PanedWindow(main, orient=tk.HORIZONTAL, bg=P.BG, sashwidth=12, bd=0)
+        self.paned.pack(fill=tk.BOTH, expand=True)
 
-        in_card, in_body = self._card(paned, "Input", "EPSG:26191")
+        in_card, in_body = self._card(self.paned, "Input", "EPSG:26191")
         tk.Label(
-            in_body, text='One point per line:  X Y key:value key:"value with spaces"',
-            font=self.f_caption, bg=P.CARD, fg=P.SECONDARY, anchor=tk.W,
+            in_body, text='X Y key:value key:"value with spaces"   ·   Ctrl+M opens the live map',
+            font=self.f_caption, bg=P.CARD, fg=P.SECONDARY, anchor=tk.W, justify=tk.LEFT,
         ).pack(fill=tk.X, pady=(0, 8))
         self.input_text = self._text(in_body, bg=P.CARD)
         self.input_text.insert("1.0", SAMPLE)
         self.input_text.tag_configure("error", background=P.ERROR_SOFT)
         self.input_text.edit_modified(False)
         self.input_text.bind("<<Modified>>", self._on_modified)
-        paned.add(in_card, minsize=300, stretch="always")
+        self.paned.add(in_card, minsize=140, stretch="always")
 
-        out_card, out_body = self._card(paned, "GeoJSON", "EPSG:4326")
+        out_card, out_body = self._card(self.paned, "GeoJSON", "EPSG:4326")
         self.output_text = self._text(out_body, bg=P.CODE)
         self.output_text.configure(state=tk.DISABLED)
-        paned.add(out_card, minsize=320, stretch="always")
-        self.root.after_idle(lambda: paned.sash_place(0, int(paned.winfo_width() * 0.42), 0))
-
-        # Footer: status (left), actions (right, primary last)
-        foot = tk.Frame(main, bg=P.BG)
-        foot.pack(fill=tk.X, pady=(16, 0))
-        self.status_dot = tk.Label(foot, text="●", font=self.f_caption, bg=P.BG, fg=P.SECONDARY)
-        self.status_dot.pack(side=tk.LEFT)
-        self.status_var = tk.StringVar(value="Ready")
-        tk.Label(foot, textvariable=self.status_var, font=self.f_body, bg=P.BG, fg=P.SECONDARY).pack(
-            side=tk.LEFT, padx=(6, 0)
-        )
-
-        self.copy_btn = self._button(foot, "Copy", self.copy_to_clipboard, P.ACCENT, P.ACCENT_HOVER, "#FFFFFF")
-        self.copy_btn.pack(side=tk.RIGHT)
-        self._button(foot, "Save…", self.save_geojson, P.FILL, P.FILL_HOVER, P.TEXT).pack(side=tk.RIGHT, padx=8)
-        self._button(foot, "Clear", self.clear_all, P.BG, P.FILL, P.ACCENT).pack(side=tk.RIGHT)
+        self.paned.add(out_card, minsize=140, stretch="always")
 
     def _card(self, parent, title: str, subtitle: str):
         P = Palette
@@ -190,7 +353,7 @@ class GeoJsonConverterApp:
         txt = tk.Text(
             holder, font=self.f_mono, wrap=tk.NONE, bg=bg, fg=P.TEXT, insertbackground=P.ACCENT,
             selectbackground="#B3D7FF", selectforeground=P.TEXT, relief=tk.FLAT, bd=0,
-            highlightthickness=0, padx=4, pady=4, undo=True,
+            highlightthickness=0, padx=4, pady=4, undo=True, width=1, height=1,
         )
         ys = tk.Scrollbar(holder, orient=tk.VERTICAL, command=txt.yview, width=10)
         xs = tk.Scrollbar(holder, orient=tk.HORIZONTAL, command=txt.xview, width=10)
@@ -200,11 +363,12 @@ class GeoJsonConverterApp:
         txt.pack(fill=tk.BOTH, expand=True)
         return txt
 
-    def _segmented(self, parent, label: str, var: tk.StringVar, options):
+    def _segmented(self, parent, label: str, var: tk.StringVar, options) -> tk.Frame:
         P = Palette
-        tk.Label(parent, text=label, font=self.f_caption, bg=P.BG, fg=P.SECONDARY).pack(side=tk.LEFT, padx=(0, 8))
-        track = tk.Frame(parent, bg=P.FILL, padx=2, pady=2)
-        track.pack(side=tk.LEFT, padx=(0, 24))
+        box = tk.Frame(parent, bg=P.BG)
+        tk.Label(box, text=label, font=self.f_caption, bg=P.BG, fg=P.SECONDARY, width=8, anchor=tk.W).pack(side=tk.LEFT)
+        track = tk.Frame(box, bg=P.FILL, padx=2, pady=2)
+        track.pack(side=tk.LEFT)
         segs = {}
 
         def paint(*_):
@@ -224,6 +388,7 @@ class GeoJsonConverterApp:
             segs[value] = seg
         var.trace_add("write", paint)
         paint()
+        return box
 
     def _button(self, parent, text, command, bg, hover, fg) -> tk.Label:
         btn = tk.Label(parent, text=text, font=(self.f_body[0], self.f_body[1], "bold"),
@@ -236,7 +401,80 @@ class GeoJsonConverterApp:
     def _bind_shortcuts(self):
         self.root.bind("<Control-Shift-C>", lambda _e: self.copy_to_clipboard())
         self.root.bind("<Control-s>", lambda _e: self.save_geojson())
+        self.root.bind("<Control-m>", lambda _e: self.open_map())
         self.root.bind("<Escape>", lambda _e: self._status("Ready", Palette.SECONDARY))
+
+    # ---- responsive layout ----
+
+    def _on_resize(self, event):
+        if event.widget is not self.root:
+            return
+        w = event.width
+        stack, compact = w < STACK_BELOW, w < COMPACT_BELOW
+        self.status_lbl.configure(wraplength=max(160, w - (60 if compact else 420)))
+        if self._layout == (stack, compact):
+            return
+        self._layout = (stack, compact)
+
+        for i, item in enumerate(self.toolbar_items):
+            if compact:
+                item.grid(row=i, column=0, sticky=tk.W, pady=(0, 8 if i < 2 else 0))
+            else:
+                item.grid(row=0, column=i, sticky=tk.W, padx=(0, 24))
+
+        if compact:
+            self.subtitle_lbl.pack_forget()
+            self.status_row.grid(row=0, column=0, columnspan=2, sticky=tk.W)
+            self.actions.grid(row=1, column=0, columnspan=2, sticky=tk.E, pady=(8, 0))
+        else:
+            self.subtitle_lbl.pack(anchor=tk.W, pady=(2, 0), after=self.title_lbl)
+            self.status_row.grid(row=0, column=0, columnspan=1, sticky=tk.W)
+            self.actions.grid(row=0, column=1, columnspan=1, sticky=tk.E, pady=0)
+
+        self.paned.configure(orient=tk.VERTICAL if stack else tk.HORIZONTAL)
+        self.root.after_idle(self._place_sash)
+
+    def _place_sash(self):
+        self.paned.update_idletasks()
+        if str(self.paned.cget("orient")) == tk.VERTICAL:
+            self.paned.sash_place(0, 0, int(self.paned.winfo_height() * 0.4))
+        else:
+            self.paned.sash_place(0, int(self.paned.winfo_width() * 0.42), 0)
+
+    # ---- live map ----
+
+    def _publish(self, error: str | None = None):
+        self._map_payload = json.dumps({"rev": self._rev, "data": self._map_data, "error": error}).encode()
+
+    def open_map(self):
+        if not self._server:
+            app = self
+
+            class Handler(BaseHTTPRequestHandler):
+                def do_GET(self):
+                    path = self.path.split("?")[0]
+                    if path == "/data":
+                        body, ctype = app._map_payload, "application/json"
+                    elif path in ("/", "/index.html"):
+                        body, ctype = MAP_HTML.encode(), "text/html; charset=utf-8"
+                    else:
+                        self.send_error(404)
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *_):
+                    pass
+
+            # Bound to localhost only; daemon thread dies with the app.
+            self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        webbrowser.open(f"http://127.0.0.1:{self._server.server_port}/")
+        self._status(f"Live map at http://127.0.0.1:{self._server.server_port}/", Palette.ACCENT)
 
     # ---- behaviour ----
 
@@ -268,14 +506,18 @@ class GeoJsonConverterApp:
         self.input_text.tag_remove("error", "1.0", tk.END)
         try:
             rows = self._parse_input()
+            # [lng, lat] rounded to 8 decimals (~1.1 mm)
+            pts = [[round(v, 8) for v in self.transformer.transform(x, y)] for x, y, _ in rows]
+            geom_type = self.geom_type_var.get()
+            self._rev += 1
+            self._map_data = map_collection(rows, pts, geom_type)
+            self._publish()
+
             if not rows:
                 self._set_output("")
                 self._status("Enter X Y coordinates on the left.", Palette.SECONDARY)
                 return
 
-            # [lng, lat] rounded to 8 decimals (~1.1 mm)
-            pts = [[round(v, 8) for v in self.transformer.transform(x, y)] for x, y, _ in rows]
-            geom_type = self.geom_type_var.get()
             geometry_only = self.structure_var.get() == "Geometry Only"
             n_props = sum(len(p) for _, _, p in rows)
 
@@ -327,6 +569,7 @@ class GeoJsonConverterApp:
             if isinstance(e, LineError):
                 n = e.line_no
                 self.input_text.tag_add("error", f"{n}.0", f"{n}.end+1c")
+            self._publish(str(e))  # map keeps last good data, shows the error
             self._status(str(e), Palette.ERROR)
 
     def copy_to_clipboard(self):
@@ -378,6 +621,15 @@ def _selftest():
             assert e.line_no == 4
         else:
             raise AssertionError(bad)
+
+    rows = [(1.0, 2.0, {"a": 1}), (3.0, 4.0, {"b": 2}), (5.0, 6.0, {"a": 3})]
+    pts = [[0, 0], [1, 0], [1, 1]]
+    pt_fc = map_collection(rows, pts, "Point")["features"]
+    assert len(pt_fc) == 3 and pt_fc[1]["properties"] == {"b": 2, "_i": 2, "_x": 3.0, "_y": 4.0}
+    poly = map_collection(rows, pts, "Polygon")["features"]
+    assert len(poly) == 4 and poly[-1]["properties"] == {"a": 3, "b": 2, "_shape": True}
+    assert poly[-1]["geometry"]["coordinates"][0][-1] == [0, 0]  # ring closed
+    assert len(map_collection(rows[:1], pts[:1], "LineString")["features"]) == 1  # no shape for 1 point
     print("selftest ok")
 
 
