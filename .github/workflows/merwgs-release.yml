@@ -1,0 +1,48 @@
+name: Release Merchich → WGS 84 exe
+
+on:
+  push:
+    tags:
+      - "merwgs[0-9]+" # merwgs1, merwgs12, ...
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: python
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.14"
+
+      - name: Install locked dependencies
+        run: uv sync --locked
+
+      - name: Build exe
+        run: >
+          uv run python -m PyInstaller --onefile --windowed --clean
+          --name MerchichToWGS84
+          --collect-data pyproj --collect-data tkintermapview
+          merchich_to_mercator.py
+
+      - name: Smoke test exe
+        timeout-minutes: 3
+        run: |
+          $p = Start-Process dist\MerchichToWGS84.exe -ArgumentList '--selftest' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Write-Error "selftest failed with exit code $($p.ExitCode)"; exit 1 }
+
+      - name: Rename exe with tag
+        run: Move-Item dist\MerchichToWGS84.exe "dist\MerchichToWGS84-${{ github.ref_name }}.exe"
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: Merchich → WGS 84 ${{ github.ref_name }}
+          files: python/dist/MerchichToWGS84-${{ github.ref_name }}.exe
+          generate_release_notes: true

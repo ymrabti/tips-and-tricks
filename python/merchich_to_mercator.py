@@ -813,12 +813,27 @@ def _selftest():
     assert feature_title({"name": "A", "_i": 1}) == "A"
     assert feature_title({"id": 7, "_i": 1}) == "7"
     assert feature_title({"_i": 3}) == "Point 3" and feature_title({"_shape": True}) == "Shape"
-    print("selftest ok")
+
+    # Bundling checks (what a broken PyInstaller build would lose): proj.db and the map widget.
+    from pyproj import Transformer
+    import tkintermapview  # noqa: F401
+
+    lon, lat = Transformer.from_crs("EPSG:26191", "EPSG:4326", always_xy=True).transform(818043, 457664)
+    assert abs(lon + 1.9273) < 1e-3 and abs(lat - 34.6714) < 1e-3, (lon, lat)
+    if sys.stdout:  # None in a --windowed exe
+        print("selftest ok")
 
 
 if __name__ == "__main__":
     if "--selftest" in sys.argv:
-        _selftest()
+        try:
+            _selftest()
+        except Exception:
+            if sys.stderr:
+                import traceback
+
+                traceback.print_exc()
+            sys.exit(1)  # exit code instead of PyInstaller's blocking traceback dialog
     else:
         root = tk.Tk()
         GeoJsonConverterApp(root)
