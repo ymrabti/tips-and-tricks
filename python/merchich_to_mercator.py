@@ -68,6 +68,20 @@ def map_collection(rows: list, pts: list, geom_type: str) -> dict:
     return {"type": "FeatureCollection", "features": features}
 
 
+def feature_title(p: dict) -> str:
+    """Display name for a map feature: name, else first user property, else a fallback."""
+    if "name" in p:
+        return str(p["name"])
+    user = [v for k, v in p.items() if not k.startswith("_")]
+    return str(user[0]) if user else ("Shape" if p.get("_shape") else f"Point {p.get('_i', '')}".strip())
+
+
+TILES = {
+    "Map": "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+    "Satellite": "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+}
+
+
 # --- Live map page (served on 127.0.0.1, polls /data) -------------------------
 
 MAP_HTML = r"""<!doctype html>
@@ -308,7 +322,7 @@ class GeoJsonConverterApp:
         self.actions = tk.Frame(foot, bg=P.BG)
         self._button(self.actions, "Clear", self.clear_all, P.BG, P.FILL, P.ACCENT).pack(side=tk.LEFT)
         self._button(self.actions, "Save…", self.save_geojson, P.FILL, P.FILL_HOVER, P.TEXT).pack(side=tk.LEFT, padx=(8, 0))
-        self._button(self.actions, "Map", self.open_map, P.FILL, P.FILL_HOVER, P.TEXT).pack(side=tk.LEFT, padx=8)
+        self._button(self.actions, "Web Map ↗", self.open_map, P.FILL, P.FILL_HOVER, P.TEXT).pack(side=tk.LEFT, padx=8)
         self.copy_btn = self._button(self.actions, "Copy", self.copy_to_clipboard, P.ACCENT, P.ACCENT_HOVER, "#FFFFFF")
         self.copy_btn.pack(side=tk.LEFT)
 
@@ -316,9 +330,9 @@ class GeoJsonConverterApp:
         self.paned = tk.PanedWindow(main, orient=tk.HORIZONTAL, bg=P.BG, sashwidth=12, bd=0)
         self.paned.pack(fill=tk.BOTH, expand=True)
 
-        in_card, in_body = self._card(self.paned, "Input", "EPSG:26191")
+        in_card, in_body, _ = self._card(self.paned, "Input", "EPSG:26191")
         tk.Label(
-            in_body, text='X Y key:value key:"value with spaces"   ·   Ctrl+M opens the live map',
+            in_body, text='X Y key:value key:"value with spaces"   ·   Ctrl+M opens the web map',
             font=self.f_caption, bg=P.CARD, fg=P.SECONDARY, anchor=tk.W, justify=tk.LEFT,
         ).pack(fill=tk.X, pady=(0, 8))
         self.input_text = self._text(in_body, bg=P.CARD)
@@ -328,9 +342,14 @@ class GeoJsonConverterApp:
         self.input_text.bind("<<Modified>>", self._on_modified)
         self.paned.add(in_card, minsize=140, stretch="always")
 
-        out_card, out_body = self._card(self.paned, "GeoJSON", "EPSG:4326")
+        out_card, out_body, out_head = self._card(self.paned, "Output", "EPSG:4326")
+        self.view_var = tk.StringVar(value="json")
+        self._segmented(out_head, None, self.view_var, [("GeoJSON", "json"), ("Map", "map")],
+                        bg=P.CARD, on_pick=self._show_view).pack(side=tk.RIGHT)
         self.output_text = self._text(out_body, bg=P.CODE)
         self.output_text.configure(state=tk.DISABLED)
+        self._out_body = out_body
+        self.inner_map = None  # created on first switch to the Map view
         self.paned.add(out_card, minsize=140, stretch="always")
 
     def _card(self, parent, title: str, subtitle: str):
@@ -344,7 +363,7 @@ class GeoJsonConverterApp:
         tk.Label(head, text=subtitle, font=self.f_caption, bg=P.CARD, fg=P.SECONDARY).pack(
             side=tk.LEFT, padx=(8, 0), pady=(2, 0)
         )
-        return border, body
+        return border, body, head
 
     def _text(self, parent, bg: str) -> tk.Text:
         P = Palette
@@ -363,10 +382,11 @@ class GeoJsonConverterApp:
         txt.pack(fill=tk.BOTH, expand=True)
         return txt
 
-    def _segmented(self, parent, label: str, var: tk.StringVar, options) -> tk.Frame:
+    def _segmented(self, parent, label, var: tk.StringVar, options, bg=Palette.BG, on_pick=None) -> tk.Frame:
         P = Palette
-        box = tk.Frame(parent, bg=P.BG)
-        tk.Label(box, text=label, font=self.f_caption, bg=P.BG, fg=P.SECONDARY, width=8, anchor=tk.W).pack(side=tk.LEFT)
+        box = tk.Frame(parent, bg=bg)
+        if label:
+            tk.Label(box, text=label, font=self.f_caption, bg=bg, fg=P.SECONDARY, width=8, anchor=tk.W).pack(side=tk.LEFT)
         track = tk.Frame(box, bg=P.FILL, padx=2, pady=2)
         track.pack(side=tk.LEFT)
         segs = {}
@@ -379,7 +399,7 @@ class GeoJsonConverterApp:
 
         def pick(value):
             var.set(value)
-            self.convert_coordinates()
+            (on_pick or self.convert_coordinates)()
 
         for text, value in options:
             seg = tk.Label(track, text=text, font=self.f_body, padx=14, pady=4, cursor="hand2")
@@ -440,6 +460,163 @@ class GeoJsonConverterApp:
             self.paned.sash_place(0, 0, int(self.paned.winfo_height() * 0.4))
         else:
             self.paned.sash_place(0, int(self.paned.winfo_width() * 0.42), 0)
+
+    # ---- inner map (tkintermapview) ----
+
+    def _show_view(self):
+        holder = self.output_text.master
+        if self.view_var.get() == "map":
+            holder.pack_forget()
+            self._ensure_map().pack(fill=tk.BOTH, expand=True)
+            self.root.after(150, lambda: self._render_inner_map(fit=True))  # wait for real widget size
+        else:
+            if self.inner_map:
+                self._map_frame.pack_forget()
+            holder.pack(fill=tk.BOTH, expand=True)
+
+    def _ensure_map(self) -> tk.Frame:
+        if self.inner_map is None:
+            import tkintermapview  # lazy: only loaded when the Map view is first opened
+
+            P = Palette
+            self._map_frame = tk.Frame(self._out_body, bg=P.CARD)
+            m = tkintermapview.TkinterMapView(self._map_frame, corner_radius=0)
+            m.pack(fill=tk.BOTH, expand=True)
+            m.set_position(34.0, -5.0)
+            m.set_zoom(6)
+            m.add_left_click_map_command(self._on_map_click)
+            m.canvas.bind("<Motion>", self._on_map_hover, add="+")
+            m.canvas.bind("<Leave>", lambda _e: self._tip.place_forget(), add="+")
+            for seq in ("<B1-Motion>", "<MouseWheel>", "<Button-4>", "<Button-5>"):
+                m.canvas.bind(seq, lambda _e: self._close_popup(), add="+")
+
+            overlay = tk.Frame(m, bg=P.CARD, padx=2, pady=2)
+            overlay.place(relx=1.0, x=-10, y=10, anchor=tk.NE)
+            self._button(overlay, "Fit", lambda: self._render_inner_map(fit=True), P.CARD, P.FILL, P.ACCENT).pack(side=tk.LEFT)
+            self.tiles_var = tk.StringVar(value="Map")
+            self._segmented(overlay, None, self.tiles_var, [("Map", "Map"), ("Satellite", "Satellite")],
+                            bg=P.CARD, on_pick=lambda: m.set_tile_server(TILES[self.tiles_var.get()])).pack(side=tk.LEFT)
+
+            self._tip = tk.Label(m, font=(self.f_body[0], 9, "bold"), bg=P.TEXT, fg="#FFFFFF",
+                                 padx=8, pady=4, justify=tk.LEFT)
+            self._popup = None
+            self._popup_skip = False
+            self._inner_objs = []
+            self._inner_count = -1
+            self.inner_map = m
+        return self._map_frame
+
+    def _render_inner_map(self, fit: bool = False):
+        if self.inner_map is None or self.view_var.get() != "map" or not self._map_data:
+            return
+        m, P = self.inner_map, Palette
+        self._close_popup()
+        for obj in self._inner_objs:
+            obj.delete()
+        self._inner_objs = []
+
+        feats = self._map_data["features"]
+        for f in sorted(feats, key=lambda f: f["geometry"]["type"] == "Point"):  # shapes first, points on top
+            g = f["geometry"]
+            cmd = lambda _obj, f=f: self._open_popup(f)
+            if g["type"] == "Point":
+                lon, lat = g["coordinates"]
+                obj = m.set_marker(lat, lon, marker_color_circle="#FFFFFF", marker_color_outside=P.ACCENT,
+                                   command=cmd, data=f)
+            elif g["type"] == "LineString":
+                obj = m.set_path([(la, lo) for lo, la in g["coordinates"]], color=P.ACCENT, width=4,
+                                 command=cmd, data=f)
+            else:  # canvas has no alpha, so the polygon is outline-only
+                obj = m.set_polygon([(la, lo) for lo, la in g["coordinates"][0]], outline_color=P.ACCENT,
+                                    fill_color=None, border_width=3, command=cmd, data=f)
+            self._inner_objs.append(obj)
+
+        pts = [f["geometry"]["coordinates"] for f in feats if f["geometry"]["type"] == "Point"]
+        if pts and (fit or len(pts) != self._inner_count):
+            lons, lats = [p[0] for p in pts], [p[1] for p in pts]
+            pad = 0.002 + 0.1 * max(max(lats) - min(lats), max(lons) - min(lons))  # never a zero-size box
+            m.fit_bounding_box((max(lats) + pad, min(lons) - pad), (min(lats) - pad, max(lons) + pad))
+        self._inner_count = len(pts)
+
+    def _hit(self, x: int, y: int):
+        items = set(self.inner_map.canvas.find_overlapping(x - 2, y - 2, x + 2, y + 2))
+        for obj in reversed(self._inner_objs):  # topmost (points) first
+            ids = {getattr(obj, a, None) for a in ("big_circle", "polygon", "canvas_line", "canvas_polygon")}
+            if ids & items:
+                return obj.data
+        return None
+
+    def _on_map_hover(self, e):
+        f = self._hit(e.x, e.y) if not self._popup else None
+        if not f:
+            self._tip.place_forget()
+            return
+        text = feature_title(f["properties"])
+        if f["geometry"]["type"] == "Point":
+            lon, lat = f["geometry"]["coordinates"]
+            text += f"\n{lat:.6f}, {lon:.6f}"
+        self._tip.configure(text=text)
+        w = self._tip.winfo_reqwidth()
+        self._tip.place(x=min(e.x + 14, self.inner_map.winfo_width() - w - 6), y=max(6, e.y - 44))
+        self._tip.lift()
+
+    def _open_popup(self, f: dict):
+        P, m = Palette, self.inner_map
+        self._close_popup()
+        self._tip.place_forget()
+        self._popup_skip = True  # the release of this same click must not close it
+        p, g = f["properties"], f["geometry"]
+
+        border = tk.Frame(m, bg=P.HAIRLINE, padx=1, pady=1)
+        card = tk.Frame(border, bg=P.CARD, padx=14, pady=12)
+        card.pack()
+        head = tk.Frame(card, bg=P.CARD)
+        head.pack(fill=tk.X)
+        tk.Label(head, text=feature_title(p), font=self.f_head, bg=P.CARD, fg=P.TEXT).pack(side=tk.LEFT)
+        close = tk.Label(head, text="✕", font=self.f_caption, bg=P.CARD, fg=P.SECONDARY, padx=6, cursor="hand2")
+        close.pack(side=tk.RIGHT, padx=(16, 0))
+        close.bind("<Button-1>", lambda _e: self._close_popup())
+
+        grid = tk.Frame(card, bg=P.CARD)
+        grid.pack(fill=tk.X, pady=(8, 0))
+        user = [(k, v) for k, v in p.items() if not k.startswith("_")]
+        for r, (k, v) in enumerate(user):
+            tk.Label(grid, text=k, font=self.f_caption, bg=P.CARD, fg=P.SECONDARY, anchor=tk.W).grid(
+                row=r, column=0, sticky=tk.NW, padx=(0, 12), pady=1)
+            tk.Label(grid, text=v if isinstance(v, str) else json.dumps(v), font=self.f_body, bg=P.CARD,
+                     fg=P.TEXT, anchor=tk.W, justify=tk.LEFT, wraplength=220).grid(row=r, column=1, sticky=tk.W, pady=1)
+        if not user:
+            tk.Label(grid, text="No properties", font=self.f_caption, bg=P.CARD, fg=P.SECONDARY).grid(row=0, column=0)
+
+        if g["type"] == "Point":
+            lon, lat = g["coordinates"]
+            tk.Label(card, text=f"{lat:.6f}, {lon:.6f}\nX {p['_x']} · Y {p['_y']}  (EPSG:26191)",
+                     font=self.f_caption, bg=P.CARD, fg=P.SECONDARY, justify=tk.LEFT).pack(anchor=tk.W, pady=(10, 0))
+            coords = f"{lat:.8f}, {lon:.8f}"
+            copy = self._button(card, "Copy coordinates", lambda: self._copy_text(coords, copy, "Copy coordinates"),
+                                P.CARD, P.FILL, P.ACCENT)
+            copy.configure(padx=4, pady=2)
+            copy.pack(anchor=tk.W, pady=(6, 0))
+
+        # Anchor above the pointer, clamped inside the map.
+        border.update_idletasks()
+        w, h = border.winfo_reqwidth(), border.winfo_reqheight()
+        px, py = m.winfo_pointerx() - m.winfo_rootx(), m.winfo_pointery() - m.winfo_rooty()
+        x = max(8, min(px - w // 2, m.winfo_width() - w - 8))
+        y = py - h - 18 if py - h - 18 >= 8 else min(py + 18, max(8, m.winfo_height() - h - 8))
+        border.place(x=x, y=y)
+        self._popup = border
+
+    def _close_popup(self):
+        if self._popup:
+            self._popup.destroy()
+            self._popup = None
+
+    def _on_map_click(self, _coords):
+        if self._popup_skip:
+            self._popup_skip = False
+            return
+        self._close_popup()
 
     # ---- live map ----
 
@@ -512,6 +689,7 @@ class GeoJsonConverterApp:
             self._rev += 1
             self._map_data = map_collection(rows, pts, geom_type)
             self._publish()
+            self._render_inner_map()
 
             if not rows:
                 self._set_output("")
@@ -574,12 +752,14 @@ class GeoJsonConverterApp:
 
     def copy_to_clipboard(self):
         content = self.output_text.get("1.0", "end-1c").strip()
-        if not content:
-            return
+        if content:
+            self._copy_text(content, self.copy_btn, "Copy")
+
+    def _copy_text(self, text: str, btn: tk.Label, label: str):
         self.root.clipboard_clear()
-        self.root.clipboard_append(content)
-        self.copy_btn.configure(text="Copied ✓")
-        self.root.after(1200, lambda: self.copy_btn.configure(text="Copy"))
+        self.root.clipboard_append(text)
+        btn.configure(text="Copied ✓")
+        self.root.after(1200, lambda: btn.winfo_exists() and btn.configure(text=label))
 
     def save_geojson(self):
         content = self.output_text.get("1.0", "end-1c").strip()
@@ -630,6 +810,9 @@ def _selftest():
     assert len(poly) == 4 and poly[-1]["properties"] == {"a": 3, "b": 2, "_shape": True}
     assert poly[-1]["geometry"]["coordinates"][0][-1] == [0, 0]  # ring closed
     assert len(map_collection(rows[:1], pts[:1], "LineString")["features"]) == 1  # no shape for 1 point
+    assert feature_title({"name": "A", "_i": 1}) == "A"
+    assert feature_title({"id": 7, "_i": 1}) == "7"
+    assert feature_title({"_i": 3}) == "Point 3" and feature_title({"_shape": True}) == "Shape"
     print("selftest ok")
 
 

@@ -15,6 +15,7 @@ dependencies = [
     "pyinstaller>=6.0.0",
     "pyproj>=3.6.0",
     "shapely>=2.2.0",
+    "tkintermapview>=1.32",
     "xlrd>=2.0.1",
 ]
 
