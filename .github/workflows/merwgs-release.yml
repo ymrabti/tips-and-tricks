@@ -25,12 +25,10 @@ jobs:
       - name: Install locked dependencies
         run: uv sync --locked
 
-      - name: Build exe
-        run: >
-          uv run python -m PyInstaller --onefile --windowed --clean
-          --name MerchichToWGS84
-          --collect-data pyproj --collect-data tkintermapview
-          merchich_to_mercator.py
+      - name: Build exe (icon, version info, data files from merwgs.spec)
+        run: |
+          $env:MERWGS_BUILD = '${{ github.ref_name }}' -replace '^merwgs', ''
+          uv run python -m PyInstaller --clean --noconfirm merwgs.spec
 
       - name: Smoke test exe
         timeout-minutes: 3

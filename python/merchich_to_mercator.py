@@ -8,7 +8,15 @@ import tkinter.font as tkfont
 import urllib.parse
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from tkinter import filedialog
+
+APP_ID = "tipsandtricks.MerchichToWGS84"
+
+
+def resource(name: str) -> Path:
+    """Path to a bundled asset, both from source and inside a PyInstaller exe."""
+    return Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / "assets" / name
 
 # --- Parsing (pure, testable) -------------------------------------------------
 
@@ -90,6 +98,7 @@ MAP_HTML = r"""<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Live Map · Merchich → WGS 84</title>
+<link rel="icon" type="image/png" href="/favicon.png">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
 <style>
@@ -248,6 +257,13 @@ class GeoJsonConverterApp:
         self.root.geometry("980x640")
         self.root.minsize(420, 480)
         self.root.configure(bg=Palette.BG)
+        try:
+            if sys.platform == "win32":
+                self.root.iconbitmap(default=str(resource("merwgs.ico")))  # crisp 16/32px title bar
+            self._icon = tk.PhotoImage(file=str(resource("merwgs.png")))
+            self.root.iconphoto(True, self._icon)
+        except tk.TclError:
+            pass  # missing asset is cosmetic only
 
         # EPSG:26191 Merchich / Nord Maroc -> WGS 84
         self.transformer = Transformer.from_crs("EPSG:26191", "EPSG:4326", always_xy=True)
@@ -634,6 +650,8 @@ class GeoJsonConverterApp:
                         body, ctype = app._map_payload, "application/json"
                     elif path in ("/", "/index.html"):
                         body, ctype = MAP_HTML.encode(), "text/html; charset=utf-8"
+                    elif path == "/favicon.png" and resource("merwgs.png").exists():
+                        body, ctype = resource("merwgs.png").read_bytes(), "image/png"
                     else:
                         self.send_error(404)
                         return
@@ -820,6 +838,7 @@ def _selftest():
 
     lon, lat = Transformer.from_crs("EPSG:26191", "EPSG:4326", always_xy=True).transform(818043, 457664)
     assert abs(lon + 1.9273) < 1e-3 and abs(lat - 34.6714) < 1e-3, (lon, lat)
+    assert resource("merwgs.png").exists() and resource("merwgs.ico").exists(), "icon assets not bundled"
     if sys.stdout:  # None in a --windowed exe
         print("selftest ok")
 
@@ -835,6 +854,10 @@ if __name__ == "__main__":
                 traceback.print_exc()
             sys.exit(1)  # exit code instead of PyInstaller's blocking traceback dialog
     else:
+        if sys.platform == "win32":  # own taskbar group + icon instead of python.exe's
+            import ctypes
+
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
         root = tk.Tk()
         GeoJsonConverterApp(root)
         root.mainloop()
